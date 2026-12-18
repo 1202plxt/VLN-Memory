@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+/VLN_data/*/**
+/VLN_outputs/*/**
+!.gitkeep
+*.safetensors
+*.ckpt
+*.pt
