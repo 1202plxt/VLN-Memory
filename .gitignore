@@ -9,3 +9,11 @@ __pycache__/
 *.safetensors
 *.ckpt
 *.pt
+
+# Local context, archives and machine-specific configuration
+/.local/
+VLN_Handoff*/
+VLN_Handoff*.zip
+/MANIFEST.md
+.env.*
+!.env.example

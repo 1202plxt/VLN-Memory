@@ -10,9 +10,14 @@ VLN_code/
   src/simplevln/          DataProcess 和两阶段 SFT 模板
   eval/{panovln,simplevln}/  各自的评测实现
   tests/                  跨目录导入、模型与动作策略测试
+VLN_docs/handoff/         协作流程与公开任务记录
 VLN_data/                 checkpoints、panovln、simplevln
 VLN_outputs/              eval、logs、train
 ```
+
+## GitHub 协作
+
+[Codex 与 Antigravity 交接说明](VLN_docs/handoff/README.md) · [首次连接测试](VLN_docs/handoff/001-link.md)
 
 ## 本地检查
 
