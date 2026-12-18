@@ -3,12 +3,56 @@ __pycache__/
 .pytest_cache/
 .venv/
 .env
-/VLN_data/*/**
-/VLN_outputs/*/**
-!.gitkeep
+
+# Generated files outside the default storage roots.
+# Do not ignore data/ globally: PanoVLN has Python packages named data.
+datasets/
+scene_datasets/
+checkpoints/
+outputs/
+results/
+runs/
+logs/
+wandb/
+*.log
+events.out.tfevents.*
+*.csv
+*.tsv
+*.xlsx
+*.jsonl
+*.json.gz
+*.jsonl.gz
+metrics.json
+*_metrics.json
+summary.json
+*_summary.json
+stats.json
+*_stats.json
+results.json
+*_results.json
+*.parquet
+*.arrow
+*.glb
+*.npy
+*.npz
 *.safetensors
 *.ckpt
 *.pt
+*.pth
+
+# Local storage. Keep only the six empty directory placeholders.
+/VLN_data/*
+!/VLN_data/checkpoints/
+!/VLN_data/panovln/
+!/VLN_data/simplevln/
+/VLN_data/*/*
+!/VLN_data/*/.gitkeep
+/VLN_outputs/*
+!/VLN_outputs/eval/
+!/VLN_outputs/logs/
+!/VLN_outputs/train/
+/VLN_outputs/*/*
+!/VLN_outputs/*/.gitkeep
 
 # Local context, archives and machine-specific configuration
 /.local/

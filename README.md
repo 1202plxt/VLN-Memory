@@ -10,10 +10,22 @@ VLN_code/
   src/simplevln/          DataProcess 和两阶段 SFT 模板
   eval/{panovln,simplevln}/  各自的评测实现
   tests/                  跨目录导入、模型与动作策略测试
-VLN_docs/handoff/         协作流程与公开任务记录
+VLN_docs/handoff/         协作流程与连接测试
 VLN_data/                 checkpoints、panovln、simplevln
 VLN_outputs/              eval、logs、train
 ```
+
+## GitHub 同步范围
+
+**只同步优化后的代码及其必要的配置、测试、依赖声明和使用说明。** 该约定适用于 Codex 和 Antigravity 的所有分支。
+
+| 内容 | 存放位置 | 提交到 GitHub |
+|---|---|---|
+| 数据处理、训练、评测和统计分析脚本 | `VLN_code/` | 是 |
+| 数据集、标注、场景、模型权重 | `VLN_data/` | 否 |
+| 预测、轨迹、统计表、汇总 JSON、图表、日志、训练产物 | `VLN_outputs/` | 否 |
+
+后两个目录只跟踪空的 `.gitkeep` 占位文件。数据和输出由各机器自行准备或生成。即使结果很小或仓库改为私有，也不提交原始文件或统计报告。交接时提供代码提交号和复现命令即可。
 
 ## GitHub 协作
 
@@ -31,7 +43,7 @@ VLN_code/scripts/vln test
 VLN_code/scripts/vln annotations
 ```
 
-annotations 从固定版本恢复 SimpleVLN 自带的 val_unseen 标注并验证 SHA256。已有清单时只校验。数据、权重和运行结果默认不提交。场景需另行获得授权并放在 VLN_data/simplevln/scene_datasets。PanoVLN 使用 VLN_data/panovln 下的 scene 和 general_vln_dataset，格式见 [配置](VLN_code/src/panovln/config)。两者通过相对链接兼容各自原有目录。
+annotations 从固定版本恢复 SimpleVLN 自带的 val_unseen 标注并验证 SHA256。已有清单时只校验。场景需另行获得授权并放在 VLN_data/simplevln/scene_datasets。PanoVLN 使用 VLN_data/panovln 下的 scene 和 general_vln_dataset，格式见 [配置](VLN_code/src/panovln/config)。两者通过相对链接兼容各自原有目录。
 
 ## GPU 评测
 
