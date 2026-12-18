@@ -348,6 +348,16 @@ def frame_sequences(args, native, agent, states):
                 logs[key] = actions
     if args.actions_jsonl and replay.keys() - logs.keys():
         raise ValueError("Missing selected episodes in --actions-jsonl")
+    with habitat_episodes(args, native, replay) as (env, found):
+        for key in sorted(replay):
+            for state, frames in replay_episode(native, env, agent, found[key], replay[key], logs.get(key)):
+                yield state, frames, "actions" if key in logs else "policy"
+
+
+@contextmanager
+def habitat_episodes(args, native, keys):
+    """Build the same Habitat environment for archived replay and live evaluation."""
+    wanted = set(keys)
     cfg = native.get_config(str(args.exp_config))
     with native.habitat.config.read_write(cfg):
         ds = cfg.habitat.dataset
@@ -361,21 +371,25 @@ def frame_sequences(args, native, agent, states):
         cfg.habitat.simulator.habitat_sim_v0.gpu_device_id = 0
         cfg.habitat.task.measurements.update({"collisions": native.CollisionsMeasurementConfig()})
     dataset = native.habitat.datasets.make_dataset(id_dataset=ds.type, config=ds)
-    found = {episode_key(e.scene_id, e.episode_id): e for e in dataset.episodes}
-    if replay.keys() - found.keys():
+    found = {}
+    for ep in dataset.episodes:
+        key = episode_key(ep.scene_id, ep.episode_id)
+        if key in wanted:
+            if key in found:
+                raise ValueError(f"Duplicate Habitat episode {key}")
+            found[key] = ep
+    if wanted - found.keys():
         raise ValueError("Habitat dataset did not load all selected episodes")
-    dataset.episodes = [found[k] for k in sorted(replay)]
+    dataset.episodes = [found[k] for k in sorted(wanted)]
     env = native.Env(cfg.habitat, dataset)
     try:
-        for key in sorted(replay):
-            for state, frames in replay_episode(native, env, agent, found[key], replay[key], logs.get(key)):
-                yield state, frames, "actions" if key in logs else "policy"
+        yield env, found
     finally:
         env.close()
 
 
 @contextmanager
-def output_lock(out):
+def output_lock(out, *, resume=False):
     """Atomic output creation also protects non-POSIX hosts and separate nodes."""
     with ExitStack() as stack:
         if os.name == "posix":
@@ -385,7 +399,11 @@ def output_lock(out):
             fd = os.open(f"/tmp/vln-cf-{name}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             stack.callback(os.close, fd)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        out.mkdir(parents=True, exist_ok=False)
+        if resume:
+            if not out.is_dir():
+                raise FileNotFoundError(out)
+        else:
+            out.mkdir(parents=True, exist_ok=False)
         yield
 
 
@@ -477,6 +495,7 @@ def main():
     parser.add_argument("--dataset", type=Path, required=True, help="RxR guide or R2R episode JSON.gz")
     parser.add_argument("--exp-config", type=Path, default=PANO / "config/vln_rxr.yaml")
     parser.add_argument("--scenes-dir", type=Path, help="Override Habitat scenes_dir for replay")
+    parser.add_argument("--attn-implementation", choices=("sdpa",), default="sdpa")
     parser.add_argument("--split", default="train", help="Habitat split matching --dataset")
     parser.add_argument("--checkpoint", type=Path, default=ROOT / "VLN_data/checkpoints/PanoVLN")
     parser.add_argument(
@@ -560,7 +579,7 @@ def main():
                 15,
                 10,
                 100,
-                attn_implementation="sdpa",
+                attn_implementation=args.attn_implementation,
                 seed=args.seed,
             )
             agent.model.eval()
