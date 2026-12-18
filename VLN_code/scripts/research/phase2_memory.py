@@ -14,6 +14,27 @@ from a14_instruction_counterfactual_probe import frame_span, observe_sdpa, pack
 from phase2_selection import select_tokens
 from phase2_stats import ARMS
 
+HISTORY_SOURCES = ("replan", "all")
+
+
+def select_replan_indices(replan_steps, current_step, max_memory_images, memory_pool_window_frames):
+    """Uniformly sample past cached replan steps within the env-step sliding window."""
+    if current_step < 0:
+        return []
+    window_start = max(0, current_step + 1 - int(memory_pool_window_frames))
+    pool = [s for s in replan_steps if window_start <= s < current_step]
+    cap = max(0, int(max_memory_images))
+    if not pool or cap == 0:
+        return [current_step]
+    if len(pool) <= cap:
+        history = pool
+    elif cap == 1:
+        history = [pool[-1]]
+    else:
+        picks = np.linspace(0, len(pool) - 1, cap)
+        history = [pool[int(round(x))] for x in picks]
+    return [*history, current_step]
+
 
 @dataclass
 class Frame:
@@ -156,32 +177,70 @@ def sparse_prefill(model, inputs, memory, heads):
 
 
 class MemoryPolicy:
-    """An episode-local adapter. A queued action has an image but no native prefill.
+    """An episode-local adapter for frozen PanoVLN sparse history memory.
 
-    Perform one read-only single-token prefill on such observations using
-    exactly the same causal memory window. Never consume that token as an
-    action. All sparse arms pay the same extraction cost, including B1.
+    In default ``history_source="replan"`` mode, only decision/replan frames
+    are cached and sampled as history (zero auxiliary prefills). In legacy
+    ``history_source="all"`` mode, non-replan observations run a read-only
+    single-token prefill so native all-step sampling can read any frame.
     """
 
-    def __init__(self, native, agent, arm, key, heads, seed):
+    def __init__(
+        self,
+        native,
+        agent,
+        arm,
+        key,
+        heads,
+        seed,
+        *,
+        history_source="replan",
+        b0_replan_history=False,
+    ):
         if arm not in ARMS:
             raise ValueError(f"Unknown arm {arm}")
+        if history_source not in HISTORY_SOURCES:
+            raise ValueError(f"Unknown history_source {history_source}")
         self.native, self.agent, self.arm = native, agent, arm
         self.key, self.heads, self.seed = key, heads, seed
+        self.history_source = history_source
+        self.b0_replan_history = bool(b0_replan_history)
+        self.use_replan_selector = history_source == "replan" and (
+            arm != "B0_native" or self.b0_replan_history
+        )
         self.cache = {}
+        self.replan_steps = []
         self.steps = self.replans = self.auxiliary = self.history_slots = 0
         self.generate = agent.model.generate
+        self._stack = None
 
     def __enter__(self):
         if self.agent.rgb_history or self.steps:
             raise RuntimeError("Reset before opening a fresh episode")
-        self.hook = patch.object(self.agent.model, "generate", self._generate)
-        self.hook.start()
+        self._stack = ExitStack()
+        self._stack.enter_context(patch.object(self.agent.model, "generate", self._generate))
+        if self.use_replan_selector:
+            self._stack.enter_context(
+                patch.object(self.agent, "_select_image_indices", self._select_image_indices)
+            )
         return self
 
     def __exit__(self, *exc):
-        self.hook.stop()
+        if self._stack is not None:
+            self._stack.close()
+            self._stack = None
         self.cache.clear()
+        self.replan_steps.clear()
+
+    def _select_image_indices(self):
+        current = len(self.agent.rgb_history) - 1
+        max_memory = getattr(self.agent, "max_memory_images", 10)
+        return select_replan_indices(
+            self.replan_steps,
+            current,
+            max_memory,
+            self.agent.memory_pool_window_frames,
+        )
 
     def _history(self, indices):
         if (
@@ -216,20 +275,25 @@ class MemoryPolicy:
         inputs.update(num_beams=1, use_cache=True, disable_compile=True, do_sample=False)
         if self.arm == "B0_native":
             frame_span(inputs, agent.model.config)
-            return self.generate(**inputs)
+            result = self.generate(**inputs)
+            if not auxiliary:
+                self.replan_steps.append(self.steps)
+            return result
         history = self._history(indices)
         if self.steps in self.cache:
             raise RuntimeError("Repeated current-frame prefill")
         with torch.inference_mode(), sparse_prefill(agent.model, inputs, history, self.heads) as state:
             result = self.generate(**inputs)
         self.cache[self.steps] = Frame(self.steps, state["features"], state["scores"])
+        if not auxiliary:
+            self.replan_steps.append(self.steps)
         return result
 
     def act(self, observations, info, episode_id):
         if str(episode_id) != self.key[1] or len(self.agent.rgb_history) != self.steps:
             raise RuntimeError("Unexpected episode or frame index")
         action = self.agent.act(observations, info, episode_id)
-        if self.arm != "B0_native" and self.steps not in self.cache:
+        if self.history_source == "all" and self.arm != "B0_native" and self.steps not in self.cache:
             indices = self.agent._select_image_indices()
             images = self.agent._prepare_selected_images(indices)
             inputs = pack(
@@ -250,12 +314,13 @@ class MemoryPolicy:
         return action
 
     def audit(self):
-        if (
-            not self.replans
-            or self.replans != len(self.agent.model_generated_actions)
-            or (self.arm != "B0_native" and self.replans + self.auxiliary != self.steps)
-        ):
+        if not self.replans or self.replans != len(self.agent.model_generated_actions):
             raise RuntimeError("Incomplete coverage of the episode")
+        if self.history_source == "all" and self.arm != "B0_native":
+            if self.replans + self.auxiliary != self.steps:
+                raise RuntimeError("Incomplete coverage of the episode")
+        elif self.auxiliary != 0:
+            raise RuntimeError("Unexpected auxiliary prefills in replan/native mode")
         return {
             "replans": self.replans,
             "auxiliary_prefills": self.auxiliary,

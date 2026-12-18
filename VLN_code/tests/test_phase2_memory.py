@@ -26,7 +26,13 @@ HEADS = parse_heads("tier10")
 class TemporalTests(unittest.TestCase):
     def test_missing_reordered_and_future_frames_rejected(self):
         model = SimpleNamespace(generate=None)
-        agent = SimpleNamespace(model=model, memory_pool_window_frames=100, rgb_history=[])
+        agent = SimpleNamespace(
+            model=model,
+            memory_pool_window_frames=100,
+            max_memory_images=10,
+            rgb_history=[],
+            _select_image_indices=lambda: [],
+        )
         policy = memory.MemoryPolicy(None, agent, "B2_target_slice", KEY, HEADS, 42)
         policy.steps = 2
         for invalid in ([0, 2, 1], [1, 1, 2], [0, 3], [3, 2], [-1, 2]):
@@ -36,6 +42,42 @@ class TemporalTests(unittest.TestCase):
             policy._history([0, 2])
         with self.assertRaisesRegex(RuntimeError, "fresh episode"), policy:
             self.fail("reused a policy across episodes")
+
+    def test_replan_index_selection_window_and_uniform_cap(self):
+        self.assertEqual(memory.select_replan_indices([], 0, 10, 100), [0])
+        self.assertEqual(memory.select_replan_indices([0, 5, 11], 16, 10, 100), [0, 5, 11, 16])
+        # Sliding window is counted in env steps: window=10 at step 15 keeps >= 6.
+        self.assertEqual(memory.select_replan_indices([0, 5, 6, 11], 15, 10, 10), [6, 11, 15])
+        # Uniform cap keeps oldest and newest in-window replans with no duplicates.
+        pool = list(range(0, 40, 2))  # 20 past replan steps
+        picked = memory.select_replan_indices(pool, 45, 10, 100)
+        self.assertEqual(len(picked), 11)
+        self.assertEqual(picked[0], 0)
+        self.assertEqual(picked[-2], 38)
+        self.assertEqual(picked[-1], 45)
+        self.assertEqual(picked, sorted(set(picked)))
+        self.assertEqual(memory.select_replan_indices(pool, 45, 1, 100), [38, 45])
+        self.assertEqual(memory.select_replan_indices(pool, 45, 0, 100), [45])
+
+    def test_replan_selector_hook_restores_and_respects_b0_flag(self):
+        native_selector = lambda: [0]
+        agent = SimpleNamespace(
+            model=SimpleNamespace(generate=lambda **kw: kw),
+            memory_pool_window_frames=100,
+            max_memory_images=10,
+            rgb_history=[],
+            _select_image_indices=native_selector,
+        )
+        with memory.MemoryPolicy(None, agent, "B0_native", KEY, HEADS, 42, history_source="replan"):
+            self.assertIs(agent._select_image_indices, native_selector)
+        with memory.MemoryPolicy(
+            None, agent, "B0_native", KEY, HEADS, 42, history_source="replan", b0_replan_history=True
+        ):
+            self.assertIsNot(agent._select_image_indices, native_selector)
+        self.assertIs(agent._select_image_indices, native_selector)
+        with memory.MemoryPolicy(None, agent, "B2_target_slice", KEY, HEADS, 42, history_source="replan"):
+            self.assertIsNot(agent._select_image_indices, native_selector)
+        self.assertIs(agent._select_image_indices, native_selector)
 
 
 @unittest.skipUnless(HAS_MODEL, "Tiny CPU model requires torch and transformers with Qwen3.5")
@@ -246,37 +288,52 @@ class TinyModelTests(unittest.TestCase):
             self.assertEqual(text, "go")
             return make(len(images) - 1, rgb)
 
-        def run(future, arm):
+        def run(future, arm, history_source="all"):
             agent = Agent()
             with (
                 patch.object(memory, "pack", side_effect=auxiliary),
-                memory.MemoryPolicy(None, agent, arm, KEY, HEADS, 42) as policy,
+                memory.MemoryPolicy(
+                    None, agent, arm, KEY, HEADS, 42, history_source=history_source
+                ) as policy,
             ):
                 for i, value in enumerate([1.0, 2.0, future]):
                     obs = {"rgb": value, "instruction": {"text": "go"}}
                     self.assertEqual(policy.act(obs, {}, 91), {"action": 1})
-                    if i == 1:
+                    if history_source == "all" and i == 1:
                         # A non-decision frame has been read before the next RGB exists.
                         past = policy.cache[1]
                         self.assertEqual(past.features.shape, (360, 64))
-                retained = policy.cache[1]
-                self.assertIn(2, policy.cache)
-                self.assertNotIn(0, policy.cache)
-                self.assertEqual(retained.features.shape, (70, 64))
-                torch.testing.assert_close(retained.features, past.features[retained.ids])
-                self.assertEqual(
-                    policy.audit(), dict(replans=2, auxiliary_prefills=1, history_slots=2, history_tokens=140)
-                )
+                if history_source == "all":
+                    retained = policy.cache[1]
+                    self.assertIn(2, policy.cache)
+                    self.assertNotIn(0, policy.cache)
+                    self.assertEqual(retained.features.shape, (70, 64))
+                    torch.testing.assert_close(retained.features, past.features[retained.ids])
+                    self.assertEqual(
+                        policy.audit(),
+                        dict(replans=2, auxiliary_prefills=1, history_slots=2, history_tokens=140),
+                    )
+                else:
+                    self.assertIn(2, policy.cache)
+                    self.assertNotIn(1, policy.cache)
+                    self.assertNotIn(0, policy.cache)
+                    self.assertEqual(
+                        policy.audit(),
+                        dict(replans=2, auxiliary_prefills=0, history_slots=1, history_tokens=70),
+                    )
+                    retained, past = policy.cache[2], policy.cache[2]
             self.assertFalse(policy.cache)
             return retained, past.scores
 
-        a, score_a = run(3.0, "B2_target_slice")
-        b, score_b = run(99.0, "B2_target_slice")
+        a, score_a = run(3.0, "B2_target_slice", "all")
+        b, score_b = run(99.0, "B2_target_slice", "all")
         torch.testing.assert_close(a.features, b.features)
         torch.testing.assert_close(a.ids, b.ids)
         np.testing.assert_array_equal(score_a, score_b)
+        for arm in ("B1_random_slice", "B2_target_slice", "B3_target_2d_topk"):
+            run(4.0, arm, "replan")
         for arm in ("B1_random_slice", "B3_target_2d_topk"):
-            run(4.0, arm)
+            run(4.0, arm, "all")
 
     def test_maximum_window_and_single_head_readout(self):
         from a14_instruction_counterfactual_probe import capture

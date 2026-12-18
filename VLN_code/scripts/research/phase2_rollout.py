@@ -69,8 +69,14 @@ def protocol(args, keys, heads):
             "max_history": 10,
             "history_tokens": 70,
             "current_tokens": 360,
+            "history_source": args.history_source,
+            "b0_replan_history": bool(args.b0_replan_history),
             "selection": "48 salient/random + 22 stratified, row-major full-grid mRoPE",
-            "queued_frames": "single-token causal prefill on all sparse arms",
+            "queued_frames": (
+                "decision/replan frames cached only (zero auxiliary prefills)"
+                if args.history_source == "replan"
+                else "single-token causal prefill on all sparse arms"
+            ),
             "saliency": "mean of selected heads normalized within current frame at final prompt query",
         },
         "checkpoint": str(args.checkpoint),
@@ -88,7 +94,21 @@ def protocol(args, keys, heads):
     }
 
 
-def rollout(native, env, agent, policy_type, episode, key, arm, heads, seed, *, warmup=False):
+def rollout(
+    native,
+    env,
+    agent,
+    policy_type,
+    episode,
+    key,
+    arm,
+    heads,
+    seed,
+    *,
+    warmup=False,
+    history_source="replan",
+    b0_replan_history=False,
+):
     native.seed_all(seed)
     env.seed(seed)
     agent.reset()
@@ -103,7 +123,16 @@ def rollout(native, env, agent, policy_type, episode, key, arm, heads, seed, *, 
     cuda.reset_peak_memory_stats()
     elapsed = 0.0
     actions = []
-    with policy_type(native, agent, arm, key, heads, seed) as policy:
+    with policy_type(
+        native,
+        agent,
+        arm,
+        key,
+        heads,
+        seed,
+        history_source=history_source,
+        b0_replan_history=b0_replan_history,
+    ) as policy:
         if warmup:
             policy.act(obs, env.get_metrics(), ep.episode_id)
             cuda.synchronize()
@@ -175,7 +204,18 @@ def gpu_runner(args, keys, heads):
 
         def evaluate(key, arm, *, warmup=False):
             return rollout(
-                native, env, agent, MemoryPolicy, episodes[key], key, arm, heads, args.seed, warmup=warmup
+                native,
+                env,
+                agent,
+                MemoryPolicy,
+                episodes[key],
+                key,
+                arm,
+                heads,
+                args.seed,
+                warmup=warmup,
+                history_source=args.history_source,
+                b0_replan_history=args.b0_replan_history,
             )
 
         # Force lazy PanoVGGT loading before any recorded policy call.
@@ -183,7 +223,7 @@ def gpu_runner(args, keys, heads):
         yield evaluate
 
 
-def validate_pair(key, rows, order):
+def validate_pair(key, rows, order, history_source="replan"):
     if tuple(rows) != order:
         raise ValueError(f"Missing or misordered memory arms for {key}")
     if len({row["start_rgb_sha256"] for row in rows.values()}) != 1:
@@ -193,7 +233,7 @@ def validate_pair(key, rows, order):
         if steps != row["steps"] or not 1 <= row["replans"] <= steps:
             raise ValueError(f"Invalid trajectory for {key} in {arm}")
         slots = row["history_slots"]
-        expected_aux = 0 if arm == ARMS[0] else steps - row["replans"]
+        expected_aux = 0 if (arm == ARMS[0] or history_source == "replan") else steps - row["replans"]
         if (
             type(slots) is not int
             or not 0 <= slots <= 10 * row["replans"]
@@ -223,7 +263,7 @@ def run_pairs(args, keys, heads):
                 if saved["protocol_sha256"] != digest or saved["episode"] != list(key):
                     raise ValueError(f"Inconsistent episode checkpoint {path}")
                 rows = saved["arms"]
-                validate_pair(key, rows, order)
+                validate_pair(key, rows, order, args.history_source)
             else:
                 if evaluate is None:
                     evaluate = stack.enter_context(gpu_runner(args, keys, heads))
@@ -235,7 +275,7 @@ def run_pairs(args, keys, heads):
                         f"steps={row['steps']} {row['ms_per_step']:.1f} ms/step",
                         flush=True,
                     )
-                validate_pair(key, rows, order)
+                validate_pair(key, rows, order, args.history_source)
                 write_json(path, {"protocol_sha256": digest, "episode": key, "arms": rows})
             results[key] = rows
     report = summarize(results, args.seed)
@@ -266,6 +306,17 @@ def main(argv=None):
         "--heads",
         default="tier10",
         help="tier10, a Tier-1 layer (L19, L23 or L27), or explicit heads like L19H10,L23H7",
+    )
+    parser.add_argument(
+        "--history-source",
+        choices=["replan", "all"],
+        default="replan",
+        help="replan: cache decision frames only (zero auxiliary prefills); all: legacy per-step auxiliary prefills",
+    )
+    parser.add_argument(
+        "--b0-replan-history",
+        action="store_true",
+        help="Also restrict B0_native to past replan frames when --history-source replan",
     )
     parser.add_argument("--out", type=Path)
     parser.add_argument(

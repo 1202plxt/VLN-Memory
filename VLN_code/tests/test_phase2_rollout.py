@@ -16,13 +16,13 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "scrip
     import phase2_rollout as driver
 
 
-def outcome(arm):
+def outcome(arm, history_source="replan"):
     return {
         "start_rgb_sha256": "rgb",
         "executed_action_history": [1, 0],
         "steps": 2,
         "replans": 1,
-        "auxiliary_prefills": int(arm != driver.ARMS[0]),
+        "auxiliary_prefills": 0 if (arm == driver.ARMS[0] or history_source == "replan") else 1,
         "history_slots": 0,
         "history_tokens": 0,
         "success": int(arm == driver.ARMS[2]),
@@ -126,15 +126,19 @@ class RolloutTests(unittest.TestCase):
     def test_rejects_different_starts_and_corrupt_audits(self):
         for field, bad in [
             ("start_rgb_sha256", "other"),
-            ("auxiliary_prefills", 0),
+            ("auxiliary_prefills", 1),
             ("history_slots", 11),
             ("history_tokens", 69),
             ("steps", 1),
         ]:
-            rows = {arm: outcome(arm) for arm in driver.ARMS}
+            rows = {arm: outcome(arm, "replan") for arm in driver.ARMS}
             rows[driver.ARMS[2]][field] = bad
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                driver.validate_pair(("s", "1"), rows, driver.ARMS)
+            with self.subTest(mode="replan", field=field), self.assertRaises(ValueError):
+                driver.validate_pair(("s", "1"), rows, driver.ARMS, "replan")
+        rows_all = {arm: outcome(arm, "all") for arm in driver.ARMS}
+        rows_all[driver.ARMS[2]]["auxiliary_prefills"] = 0
+        with self.assertRaises(ValueError):
+            driver.validate_pair(("s", "1"), rows_all, driver.ARMS, "all")
 
     def test_live_actions_and_timing_exclude_habitat(self):
         native, agent, env, policy = Mock(), Mock(), Mock(), Mock()
@@ -164,7 +168,7 @@ class RolloutTests(unittest.TestCase):
         policy.act.side_effect = act
         policy.audit.return_value = {
             "replans": 1,
-            "auxiliary_prefills": 1,
+            "auxiliary_prefills": 0,
             "history_slots": 0,
             "history_tokens": 0,
         }
@@ -172,7 +176,7 @@ class RolloutTests(unittest.TestCase):
             native,
             env,
             agent,
-            lambda *_: nullcontext(policy),
+            lambda *a, **kw: nullcontext(policy),
             episode,
             ("s", "1"),
             driver.ARMS[1],
