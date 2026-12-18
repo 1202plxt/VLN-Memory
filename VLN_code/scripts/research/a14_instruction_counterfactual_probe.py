@@ -165,7 +165,7 @@ def last_query(q, k, mask, scale, span):
 
 
 @contextmanager
-def observe_sdpa(model, functional, span):
+def observe_sdpa(model, functional, span, layers=LAYERS):
     """Scope SDPA interception to one active full-attention block at a time."""
     original = functional.scaled_dot_product_attention
     weights = {}
@@ -187,11 +187,11 @@ def observe_sdpa(model, functional, span):
         return observe
 
     with ExitStack() as stack:
-        for layer in LAYERS:
+        for layer in layers:
             attn = model.model.language_model.layers[layer].self_attn
             stack.enter_context(patch.object(attn, "forward", wrap(layer, attn.forward)))
         yield weights
-    if set(weights) != set(LAYERS):
+    if set(weights) != set(layers):
         raise RuntimeError(f"Incomplete SDPA coverage: {sorted(weights)}")
 
 
